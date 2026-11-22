@@ -70,16 +70,15 @@ metadata:
   name: sitako-server-ingress
   namespace: sitako
   annotations:
-    traefik.ingress.kubernetes.io/router.entrypoints: web # Bawaan K3s (Traefik)
-    # nginx.ingress.kubernetes.io/ssl-redirect: "false" # Khusus Minikube (Nginx Ingress)
+    # traefik.ingress.kubernetes.io/router.entrypoints: web # Bawaan K3s (Traefik)
+    nginx.ingress.kubernetes.io/ssl-redirect: "false" # Khusus Minikube (Nginx Ingress)
 spec:
-  ingressClassName: traefik # Traefik adalah default ingress controller di K3s
-  # ingressClassName: nginx # Nginx adalah default ingress controller di Minikube
+  # ingressClassName: traefik # Traefik adalah default ingress controller di K3s
+  ingressClassName: nginx # Nginx adalah default ingress controller di Minikube
   rules:
     - http:
         paths:
-          - path: /api
-            # - path: / # Khusus jika ingin root path diakses langsung via Ingress Minikube
+          - path: / # Khusus jika ingin root path diakses langsung via Ingress Minikube
             pathType: Prefix
             backend:
               service:

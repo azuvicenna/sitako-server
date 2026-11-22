@@ -4,8 +4,8 @@ pipeline {
     parameters {
         choice(
             name: 'DEPLOY_MODE',
-            choices: ['docker-standalone', 'docker-multi-replica', 'k3s'],
-            description: 'Pilih mode deployment: Standalone, Multi-Replica, atau K3s'
+            choices: ['docker-standalone', 'docker-multi-replica', 'minikube'],
+            description: 'Pilih mode deployment: Standalone, Multi-Replica, atau Minikube'
         )
 
         string(
@@ -162,40 +162,40 @@ pipeline {
                     if (!(params.REPLICA_COUNT?.trim() ==~ /^[1-9][0-9]*$/)) {
                         error('REPLICA_COUNT harus berupa angka >= 1.')
                     }
-                    deployCompose('docker-compose.prod.yml', params.REPLICA_COUNT.trim(), 'loadbalancer prometheus')
+                    deployCompose('docker-compose.multi-replica.yml', params.REPLICA_COUNT.trim(), 'loadbalancer prometheus')
                 }
             }
         }
 
-        stage('Deploy (K3s)') {
+        stage('Deploy (Minikube)') {
             when {
-                expression { params.DEPLOY_MODE == 'k3s' }
+                expression { params.DEPLOY_MODE == 'minikube' }
             }
             steps {
                 script {
                     onVm('''
                         pullImageOnVm
 
-                        # 1. Save image lokal dan import ke K3s containerd
-                        runSsh "docker save '${env:APP_NAME}:latest' -o '$env:VM_APP_DIR/$env:APP_NAME.tar' && sudo k3s ctr -n k8s.io images import '$env:VM_APP_DIR/$env:APP_NAME.tar' && rm -f '$env:VM_APP_DIR/$env:APP_NAME.tar' && docker image prune -f"
+                        # 1. Load image lokal ke Minikube
+                        runSsh "minikube image load '${env:APP_NAME}:latest' && docker image prune -f"
 
                         # 2. Copy manifest, lalu buat namespace dulu
                         copyToVm k8s "$env:VM_APP_DIR/"
-                        runSsh "sudo k3s kubectl apply -f '$env:VM_APP_DIR/k8s/00-namespace-and-config.yaml'"
+                        runSsh "kubectl apply -f '$env:VM_APP_DIR/k8s/00-namespace-and-config.yaml'"
 
                         # 3. Buat/Update Secret dari .env
                         copyToVm $env:DOTENV_FILE "$env:VM_APP_DIR/.env.k8s"
                         runSsh "chmod 600 '$env:VM_APP_DIR/.env.k8s'"
-                        runSsh "sudo k3s kubectl create secret generic sitako-secret --from-env-file='$env:VM_APP_DIR/.env.k8s' -n sitako --dry-run=client -o yaml | sudo k3s kubectl apply -f -"
+                        runSsh "kubectl create secret generic sitako-secret --from-env-file='$env:VM_APP_DIR/.env.k8s' -n sitako --dry-run=client -o yaml | kubectl apply -f -"
 
                         # 4. Apply semua manifest, restart, tunggu app dan database siap
-                        runSsh "sudo k3s kubectl apply -f '$env:VM_APP_DIR/k8s/' && sudo k3s kubectl rollout restart deployment/sitako-app -n sitako"
-                        runSsh "sudo k3s kubectl rollout status deployment/sitako-app -n sitako --timeout=300s"
-                        runSsh "sudo k3s kubectl rollout status statefulset/database -n sitako --timeout=300s"
+                        runSsh "kubectl apply -f '$env:VM_APP_DIR/k8s/' && kubectl rollout restart deployment/sitako-app -n sitako"
+                        runSsh "kubectl rollout status deployment/sitako-app -n sitako --timeout=300s"
+                        runSsh "kubectl rollout status statefulset/database -n sitako --timeout=300s"
 
                         # 5. Migrasi database
                         if ($env:RUN_MIGRATION -eq 'true') {
-                            runSsh "sudo k3s kubectl exec -n sitako deploy/sitako-app -- npm run db:migrate:prod"
+                            runSsh "kubectl exec -n sitako deploy/sitako-app -c backend -- npm run db:migrate:prod"
                         }
                     ''', [
                         file(credentialsId: 'sitako-env', variable: 'DOTENV_FILE'),
@@ -208,8 +208,8 @@ pipeline {
         stage('Health Check') {
             steps {
                 script {
-                    def healthPort = (params.DEPLOY_MODE == 'docker-multi-replica' || params.DEPLOY_MODE == 'k3s') ? '80' : '8080'
-                    def healthPath = params.DEPLOY_MODE == 'k3s' ? '/api/health' : '/'
+                    def healthPort = (params.DEPLOY_MODE == 'docker-multi-replica' || params.DEPLOY_MODE == 'minikube') ? '80' : '8080'
+                    def healthPath = params.DEPLOY_MODE == 'minikube' ? '/api/health' : '/'
                     withEnv(["HEALTH_PORT=${healthPort}", "HEALTH_PATH=${healthPath}"]) {
                         onVm('''
                             Start-Sleep -Seconds 20
@@ -217,7 +217,7 @@ pipeline {
                             $healthy = $false
                             for ($attempt = 1; $attempt -le 10 -and -not $healthy; $attempt++) {
                                 Write-Host "Mengecek status aplikasi... (Percobaan $attempt dari 10)"
-                                & ssh -p $env:VM_PORT @sshOptions $remote "curl -sf --max-time 5 -o /dev/null http://localhost:$env:HEALTH_PORT$env:HEALTH_PATH"
+                                & ssh -p $env:VM_PORT @sshOptions $remote "TARGET=\$(minikube ip 2>/dev/null || echo localhost); curl -sf --max-time 5 -o /dev/null http://\$TARGET:$env:HEALTH_PORT$env:HEALTH_PATH || curl -sf --max-time 5 -o /dev/null http://localhost:$env:HEALTH_PORT$env:HEALTH_PATH"
                                 $healthy = $LASTEXITCODE -eq 0
                                 if (-not $healthy) { Start-Sleep -Seconds 10 }
                             }
@@ -300,7 +300,7 @@ def deployCompose(String composeFile, String appScale, String edgeServices) {
         "COMPOSE_FILE=${composeFile}",
         "APP_SCALE=${appScale}",
         "EDGE_SERVICES=${edgeServices}",
-        "OTHER_COMPOSE_FILE=${isStandalone ? 'docker-compose.prod.yml' : 'docker-compose.yml'}",
+        "OTHER_COMPOSE_FILE=${isStandalone ? 'docker-compose.multi-replica.yml' : 'docker-compose.yml'}",
         "OTHER_NETWORK=${isStandalone ? 'sitako-network' : 'sitako-server_backend'}"
     ]) {
         onVm('''

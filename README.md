@@ -188,15 +188,15 @@ Menggunakan reverse proxy Nginx di port 80 dan mendukung horizontal scaling kont
 
 - Menjalankan dengan 2 replika backend `app`:
   ```bash
-  docker compose -f docker-compose.prod.yml up -d --scale app=2
+  docker compose -f docker-compose.multi-replica.yml up -d --scale app=2
   ```
 - Menjalankan migrasi database di dalam kontainer:
   ```bash
-  docker compose -f docker-compose.prod.yml exec app npm run db:migrate:prod
+  docker compose -f docker-compose.multi-replica.yml exec app npm run db:migrate:prod
   ```
 - Mengisi akun pustakawan awal:
   ```bash
-  docker compose -f docker-compose.prod.yml exec app npm run db:seed:prod
+  docker compose -f docker-compose.multi-replica.yml exec app npm run db:seed:prod
   ```
 - Melihat log load balancer / app:
   ```bash
@@ -204,7 +204,7 @@ Menggunakan reverse proxy Nginx di port 80 dan mendukung horizontal scaling kont
   ```
 - Menghentikan container production:
   ```bash
-  docker compose -f docker-compose.prod.yml down
+  docker compose -f docker-compose.multi-replica.yml down
   ```
 
 Akses layanan pendukung:
@@ -338,8 +338,8 @@ Aplikasi ini sudah dipasang otomatisasi melalui `Jenkinsfile` dengan dukungan pa
 
 - **`DEPLOY_MODE`** (Pilihan target deployment):
   - `docker-standalone`: Menjalankan kontainer tunggal menggunakan `docker-compose.yml` (port `8080`).
-  - `docker-multi-replica`: Menjalankan kontainer multi-replika menggunakan `docker-compose.prod.yml` dengan Nginx Load Balancer (port `80`).
-  - `k3s`: Menjalankan deployment ke Kubernetes cluster lokal (K3s) menggunakan manifest di folder `k8s/` (port `80` via Traefik Ingress).
+  - `docker-multi-replica`: Menjalankan kontainer multi-replika menggunakan `docker-compose.multi-replica.yml` dengan Nginx Load Balancer (port `80`).
+  - `minikube`: Menjalankan deployment ke Kubernetes cluster lokal (Minikube) menggunakan manifest di folder `k8s/` (port `80` via Nginx Ingress).
 - **`REPLICA_COUNT`**: Menentukan jumlah replika service backend (khusus mode `docker-multi-replica`, default: `2`).
 - **`RUN_MIGRATION`**: Menjalankan migrasi database otomatis (`npm run db:migrate:prod`) setelah deployment berhasil (default: `true`).
 
@@ -354,10 +354,10 @@ Aplikasi ini sudah dipasang otomatisasi melalui `Jenkinsfile` dengan dukungan pa
 7. **Docker Build & Push**: Melakukan login ke Docker Registry, mem-build Docker image dengan tag nomor build (`${BUILD_NUMBER}`) dan `latest`, lalu melakukan _push_ image ke Docker Registry.
 8. **Deploy (Dinamis sesuai `DEPLOY_MODE`)**:
    - **Docker Standalone**: Melakukan _pull_ image terbaru di VM dari registry, menyalin file `docker-compose.yml`, direktori `infra/`, dan file `.env`, menjalankan migrasi DB (`npm run db:migrate:prod`), lalu menyalakan stack container aplikasi tunggal.
-   - **Docker Multi-Replica**: Melakukan _pull_ image terbaru di VM dari registry, menyalin `docker-compose.prod.yml`, direktori `infra/`, dan file `.env`, menjalankan migrasi DB, lalu melakukan _scaling_ replika container `app` sesuai `REPLICA_COUNT` dengan Nginx Load Balancer.
-   - **K3s**: Melakukan _pull_ image terbaru di VM, menyimpannya ke file `.tar` lokal lalu mengimpornya ke runtime containerd K3s (`sudo k3s ctr -n k8s.io images import`), menerapkan seluruh manifest Kubernetes (`k8s/`), membuat/memperbarui Kubernetes Secret dari file `.env`, memicu _rollout restart_ deployment `sitako-app`, dan menjalankan migrasi DB di dalam Pod.
+   - **Docker Multi-Replica**: Melakukan _pull_ image terbaru di VM dari registry, menyalin `docker-compose.multi-replica.yml`, direktori `infra/`, dan file `.env`, menjalankan migrasi DB, lalu melakukan _scaling_ replika container `app` sesuai `REPLICA_COUNT` dengan Nginx Load Balancer.
+   - **Minikube**: Melakukan _pull_ image terbaru di VM dari registry, me-load image ke Minikube (`minikube image load`), menerapkan seluruh manifest Kubernetes (`k8s/`), membuat/memperbarui Kubernetes Secret dari file `.env`, memicu _rollout restart_ deployment `sitako-app`, dan menjalankan migrasi DB di dalam Pod.
 9. **Health Check**: Menguji endpoint aplikasi di VM secara dinamis via `curl` dengan mekanisme pengulangan otomatis (hingga 10 kali percobaan):
    - Mode `docker-standalone`: Port `8080`, path `/`
    - Mode `docker-multi-replica`: Port `80` (Nginx), path `/`
-   - Mode `k3s`: Port `80` (Ingress Traefik), path `/api/health`
+   - Mode `minikube`: Port `80` (Ingress Nginx), path `/api/health` (atau `/`)
 10. **Post Actions (Cleanup & Notification)**: Selalu membersihkan workspace di agent Jenkins (`deleteDir()`) serta mencatat notifikasi status eksekusi pipeline (berhasil / gagal).

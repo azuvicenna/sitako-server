@@ -3,7 +3,7 @@ name: sitako-server
 # SITAKO Server - Production Compose with Nginx Load Balancer
 # 
 # Jalankan dengan:
-#   docker compose -f docker-compose.prod.yml up -d --scale app=2
+#   docker compose -f docker-compose.multi-replica.yml up -d --scale app=2
 # -----------------------------------------------------------------------------
 
 services:
