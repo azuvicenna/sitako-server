@@ -221,11 +221,12 @@ Folder `k8s/` menyediakan manifest lengkap untuk deployment ke cluster Kubernete
 
 Mode ini direkomendasikan untuk pengembangan dan pengujian Kubernetes secara langsung di laptop (Windows/macOS/Linux) menggunakan driver Docker:
 
-1. **Nyalakan Minikube Cluster & Aktifkan Ingress:**
+1. **Nyalakan Minikube Cluster & Aktifkan Ingress serta Metrics Server:**
 
    ```bash
    minikube start --driver=docker
    minikube addons enable ingress
+   minikube addons enable metrics-server
    ```
 
 2. **Build Image Backend & Load ke Minikube:**
@@ -237,10 +238,16 @@ Mode ini direkomendasikan untuk pengembangan dan pengujian Kubernetes secara lan
 
    _(Tips: Anda juga bisa me-load image base PostgreSQL jika koneksi lambat: `minikube image load postgres:18-alpine`)_
 
-3. **Deploy Seluruh Manifest (Namespace, Config, Postgres, Redis, App, Monitoring, HPA):**
+3. **Deploy Namespace, Secret, dan Seluruh Manifest (Postgres, Redis, App, Monitoring, HPA):**
 
    ```bash
+   # Buat namespace sitako dan ConfigMap terlebih dahulu
    kubectl apply -f k8s/00-namespace-and-config.yaml
+
+   # Buat Kubernetes Secret dari file .env lokal (wajib agar pod tidak error)
+   kubectl create secret generic sitako-secret --from-env-file=.env -n sitako
+
+   # Deploy seluruh workload
    kubectl apply -f k8s/01-postgres.yaml
    kubectl apply -f k8s/02-redis.yaml
    kubectl apply -f k8s/03-app.yaml
@@ -310,9 +317,15 @@ Untuk deployment di lingkungan K3s (misalnya di Virtual Machine Multipass):
    ```bash
    sudo k3s ctr -n k8s.io images import sitako-server.tar
    ```
-2. **Deploy Manifests (Namespace, Postgres, Redis, App, Monitoring, HPA):**
+2. **Deploy Namespace, Secret, dan Manifests (Postgres, Redis, App, Monitoring, HPA):**
    ```bash
+   # Buat namespace dan ConfigMap
    kubectl apply -f k8s/00-namespace-and-config.yaml
+
+   # Buat Secret dari file .env
+   kubectl create secret generic sitako-secret --from-env-file=.env -n sitako
+
+   # Deploy seluruh workload
    kubectl apply -f k8s/01-postgres.yaml
    kubectl apply -f k8s/02-redis.yaml
    kubectl apply -f k8s/03-app.yaml
