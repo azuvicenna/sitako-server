@@ -76,7 +76,7 @@ CREATE TABLE "members" (
 	"created_at" timestamp DEFAULT now() NOT NULL
 );
 --> statement-breakpoint
-CREATE TABLE "reminder_logs" (
+CREATE TABLE IF NOT EXISTS "reminder_logs" (
 	"id" text PRIMARY KEY NOT NULL,
 	"transaksi_id" text NOT NULL,
 	"tipe_pengingat" text NOT NULL,
@@ -84,7 +84,7 @@ CREATE TABLE "reminder_logs" (
 	"sent_at" timestamp DEFAULT now() NOT NULL
 );
 --> statement-breakpoint
-CREATE TABLE "scheduler_locks" (
+CREATE TABLE IF NOT EXISTS "scheduler_locks" (
 	"job_name" text PRIMARY KEY NOT NULL,
 	"locked_by" text NOT NULL,
 	"expires_at" timestamp NOT NULL,

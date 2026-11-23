@@ -244,8 +244,8 @@ Mode ini direkomendasikan untuk pengembangan dan pengujian Kubernetes secara lan
    # Buat namespace sitako dan ConfigMap terlebih dahulu
    kubectl apply -f k8s/00-namespace-and-config.yaml
 
-   # Buat Kubernetes Secret dari file .env lokal (wajib agar pod tidak error)
-   kubectl create secret generic sitako-secret --from-env-file=.env -n sitako
+   # Buat Kubernetes Secret dari file .env lokal (idempoten / aman dieksekusi berulang kali)
+   kubectl create secret generic sitako-secret --from-env-file=.env -n sitako --dry-run=client -o yaml | kubectl apply -f -
 
    # Deploy seluruh workload
    kubectl apply -f k8s/01-postgres.yaml
@@ -322,8 +322,8 @@ Untuk deployment di lingkungan K3s (misalnya di Virtual Machine Multipass):
    # Buat namespace dan ConfigMap
    kubectl apply -f k8s/00-namespace-and-config.yaml
 
-   # Buat Secret dari file .env
-   kubectl create secret generic sitako-secret --from-env-file=.env -n sitako
+   # Buat Secret dari file .env (idempoten / aman dieksekusi berulang kali)
+   kubectl create secret generic sitako-secret --from-env-file=.env -n sitako --dry-run=client -o yaml | kubectl apply -f -
 
    # Deploy seluruh workload
    kubectl apply -f k8s/01-postgres.yaml

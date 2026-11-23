@@ -8,33 +8,8 @@ export const getInstanceId = (): string => {
 };
 
 export const ensureLockTablesExist = async (): Promise<void> => {
-  try {
-    await db.execute(sql`
-      CREATE TABLE IF NOT EXISTS scheduler_locks (
-        job_name VARCHAR(100) PRIMARY KEY,
-        locked_by VARCHAR(100) NOT NULL,
-        expires_at TIMESTAMP NOT NULL,
-        created_at TIMESTAMP DEFAULT NOW() NOT NULL
-      );
-    `);
-
-    await db.execute(sql`
-      CREATE TABLE IF NOT EXISTS reminder_logs (
-        id VARCHAR(50) PRIMARY KEY,
-        transaksi_id VARCHAR(50) NOT NULL REFERENCES transactions(id) ON DELETE CASCADE ON UPDATE CASCADE,
-        tipe_pengingat VARCHAR(50) NOT NULL,
-        sent_date DATE NOT NULL,
-        sent_at TIMESTAMP DEFAULT NOW() NOT NULL
-      );
-    `);
-
-    await db.execute(sql`
-      CREATE UNIQUE INDEX IF NOT EXISTS reminder_tx_type_date_idx
-      ON reminder_logs (transaksi_id, tipe_pengingat, sent_date);
-    `);
-  } catch (error) {
-    logger.error('Error ensuring scheduler tables exist:', error);
-  }
+  // Tabel scheduler_locks dan reminder_logs dikelola secara aman oleh skema Drizzle ORM
+  // dan migrasi database (npm run db:migrate:prod).
 };
 
 /**
