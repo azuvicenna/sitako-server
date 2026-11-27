@@ -10,6 +10,9 @@ services:
   # Service App (Backend Node.js)
   # Tanpa container_name & port mapping host agar siap di-scale multi-replica
   app:
+    build:
+      context: .
+      dockerfile: Dockerfile
     image: sitako-server:latest
     restart: unless-stopped
     environment:
@@ -25,11 +28,13 @@ services:
       database:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     networks:
       - backend
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:${PORT:-8080}/"]
+      test: ["CMD", "curl", "-f", "http://localhost:${PORT:-8080}/api/health"]
       interval: 30s
       timeout: 10s
       retries: 5
@@ -42,6 +47,26 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: sitako-server:latest
+    container_name: sitako-migrate
+    restart: "no"
+    command: ["npm", "run", "db:migrate:prod"]
+    environment:
+      - NODE_ENV=${NODE_ENV:-production}
+      - POSTGRES_HOST=database
+      - REDIS_HOST=redis
+    env_file:
+      - .env
+    depends_on:
+      database:
+        condition: service_healthy
+    networks:
+      - backend
+
   # Service Load Balancer (Nginx Reverse Proxy)
   # Menerima trafik publik di port 80 (atau LB_PORT) dan membaginya ke seluruh replika app
   loadbalancer:
@@ -53,11 +78,12 @@ services:
     volumes:
       - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
     depends_on:
-      - app
+      app:
+        condition: service_healthy
     networks:
       - backend
     healthcheck:
-      test: ["CMD-SHELL", "wget -q --spider http://localhost/nginx-health || exit 1"]
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/nginx-health || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -93,6 +119,11 @@ services:
       - redis-data:/data
     networks:
       - backend
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
   # --- Monitoring stack ---
 

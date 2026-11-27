@@ -12,10 +12,15 @@ scrape_configs:
       - targets: ["localhost:9091"]
 
   # App SITAKO-server (Express + prom-client di endpoint /metrics)
+  # Menggunakan dns_sd_configs agar seluruh replika app di-scrape otomatis di mode multi-replica maupun standalone
   - job_name: "sitako-app"
     metrics_path: /metrics
-    static_configs:
-      - targets: ["app:8080"]
+    dns_sd_configs:
+      - names:
+          - "app"
+        type: "A"
+        port: 8080
+        refresh_interval: 15s
 
   # Postgres exporter
   - job_name: "postgres"

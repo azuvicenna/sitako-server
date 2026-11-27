@@ -21,7 +21,7 @@ Berikut adalah beberapa teknologi utama yang digunakan beserta fungsinya:
 - **Prometheus & Exporters**: Monitoring stack untuk mengumpulkan dan memvisualisasikan metrics performa aplikasi, PostgreSQL, dan Redis.
 - **OpenTelemetry**: Standar observabilitas (APM) open-source untuk distributed tracing dan metrics telemetry yang menginstrumentasi request HTTP, database queries (PostgreSQL), cache (Redis), dan Winston logging secara otomatis.
 - **Docker & Docker Compose**: Mengemas aplikasi beserta ekosistem pendukungnya (PostgreSQL, Redis, Exporters, dan Prometheus) ke dalam container.
-- **Jenkins**: Tools CI/CD untuk mengotomatisasi pipeline mulai dari build, test, hingga proses deploy langsung ke Virtual Machine (VirtualBox / Multipass).
+- **Jenkins**: Tools CI/CD untuk mengotomatisasi pipeline mulai dari build, test, hingga proses deploy ke **Server Linux** (via SSH) maupun **Local** (Docker/Minikube).
 
 ## Daftar Library Dependencies
 
@@ -155,23 +155,23 @@ Tersedia 9 skenario pengujian beban (_load & performance testing_) menggunakan k
 
 ### Menggunakan Docker & Monitoring Stack
 
-Tersedia 2 mode deployment Docker:
+Tersedia 2 mode deployment Docker (dapat dijalankan langsung di **Local** maupun di **Server Linux**):
 
 #### 1. Mode Standalone (Single Instance)
 
-Cocok untuk pengembangan atau server dengan beban standar:
+Cocok untuk pengembangan lokal atau server dengan beban standar:
 
-- Menjalankan seluruh container di background:
+- Build image dan jalankan seluruh container di background (migrasi database berjalan otomatis melalui service `migrate`):
   ```bash
-  docker compose up -d
+  docker compose up -d --build --wait
   ```
-- Menjalankan migrasi database di dalam kontainer:
-  ```bash
-  docker compose exec app npm run db:migrate:prod
-  ```
-- Mengisi akun pustakawan awal:
+- Mengisi akun pustakawan awal (opsional, jalankan sekali pada database baru):
   ```bash
   docker compose exec app npm run db:seed:prod
+  ```
+- Menjalankan ulang migrasi database secara manual (jika diperlukan):
+  ```bash
+  docker compose exec app npm run db:migrate:prod
   ```
 - Melihat log dari container aplikasi:
   ```bash
@@ -184,17 +184,13 @@ Cocok untuk pengembangan atau server dengan beban standar:
 
 #### 2. Mode Production dengan Nginx Load Balancer (Multi-Replica)
 
-Menggunakan reverse proxy Nginx di port 80 dan mendukung horizontal scaling kontainer `app`:
+Menggunakan reverse proxy Nginx di port `80` (atau `LB_PORT`) dengan resolusi DNS dinamis dan mendukung horizontal scaling kontainer `app`:
 
-- Menjalankan dengan 2 replika backend `app`:
+- Build image dan jalankan dengan 2 replika backend `app` (migrasi database berjalan otomatis satu kali sebelum replika `app` naik):
   ```bash
-  docker compose -f docker-compose.multi-replica.yml up -d --scale app=2
+  docker compose -f docker-compose.multi-replica.yml up -d --build --scale app=2 --wait
   ```
-- Menjalankan migrasi database di dalam kontainer:
-  ```bash
-  docker compose -f docker-compose.multi-replica.yml exec app npm run db:migrate:prod
-  ```
-- Mengisi akun pustakawan awal:
+- Mengisi akun pustakawan awal (opsional, jalankan sekali pada database baru):
   ```bash
   docker compose -f docker-compose.multi-replica.yml exec app npm run db:seed:prod
   ```
@@ -210,8 +206,8 @@ Menggunakan reverse proxy Nginx di port 80 dan mendukung horizontal scaling kont
 Akses layanan pendukung:
 
 - **Prometheus UI**: `http://localhost:9091`
-- **Application Metrics**: `http://localhost:8080/metrics`
-- **Health Check Endpoint**: `http://localhost:8080/`
+- **Application Metrics**: `http://localhost:8080/metrics` (standalone)
+- **Health Check Endpoint**: `http://localhost:8080/api/health` (standalone) atau `http://localhost/api/health` (multi-replica via Nginx)
 
 ### Deployment ke Kubernetes
 
@@ -309,9 +305,9 @@ Mode ini direkomendasikan untuk pengembangan dan pengujian Kubernetes secara lan
      minikube delete
      ```
 
-#### 2. Menjalankan di K3s (Server Linux / VM Multipass)
+#### 2. Menjalankan di K3s (Server Linux)
 
-Untuk deployment di lingkungan K3s (misalnya di Virtual Machine Multipass):
+Untuk deployment di lingkungan K3s pada server Linux:
 
 1. **Import Docker Image ke Runtime Containerd K3s:**
    ```bash
@@ -345,32 +341,35 @@ Untuk deployment di lingkungan K3s (misalnya di Virtual Machine Multipass):
 
 ### CI/CD dengan Jenkins
 
-Aplikasi ini sudah dipasang otomatisasi melalui `Jenkinsfile` dengan dukungan parameter pipeline dinamis (`Build with Parameters`). Anda dapat memilih target deployment sesuai kebutuhan:
+Aplikasi ini dilengkapi otomatisasi melalui `Jenkinsfile` dengan dukungan parameter pipeline dinamis (`Build with Parameters`) untuk target **Server Linux** (via SSH) maupun **Local** (Docker/Minikube lokal).
 
 #### Parameter Pipeline:
 
-- **`DEPLOY_MODE`** (Pilihan target deployment):
+- **`DEPLOY_TARGET`** (Pilihan target lingkungan):
+  - `linux-server`: Melakukan push image ke Docker Registry dan deploy ke server Linux remote via SSH (menggunakan kredensial `linux-server-ssh-key`).
+  - `local`: Melakukan build image dan deploy langsung di host lokal tempat Jenkins/Docker berjalan tanpa SSH maupun push ke registry.
+- **`DEPLOY_MODE`** (Pilihan mode deployment):
   - `docker-standalone`: Menjalankan kontainer tunggal menggunakan `docker-compose.yml` (port `8080`).
   - `docker-multi-replica`: Menjalankan kontainer multi-replika menggunakan `docker-compose.multi-replica.yml` dengan Nginx Load Balancer (port `80`).
-  - `minikube`: Menjalankan deployment ke Kubernetes cluster lokal (Minikube) menggunakan manifest di folder `k8s/` (port `80` via Nginx Ingress).
+  - `minikube`: Menjalankan deployment ke Kubernetes cluster (Minikube) menggunakan manifest di folder `k8s/` (port `80` via Nginx Ingress).
 - **`REPLICA_COUNT`**: Menentukan jumlah replika service backend (khusus mode `docker-multi-replica`, default: `2`).
-- **`RUN_MIGRATION`**: Menjalankan migrasi database otomatis (`npm run db:migrate:prod`) setelah deployment berhasil (default: `true`).
+- **`RUN_MIGRATION`**: Menjalankan migrasi database otomatis (`npm run db:migrate:prod`) saat deployment (default: `true`).
 
 #### Tahapan Pipeline:
 
-1. **Verify VM Connection**: Memvalidasi konektivitas SSH dari agent Jenkins ke Virtual Machine target (VirtualBox via port forwarding `2222`).
+1. **Verify Server Connection**: _(Khusus `linux-server`)_ Memvalidasi konektivitas SSH dari agent Jenkins ke server Linux target (`SERVER_USER@SERVER_HOST` port `SERVER_PORT`).
 2. **Checkout**: Mengambil kode sumber terbaru dari repositori Git (`checkout scm`).
 3. **Install Dependencies**: Memasang seluruh dependensi Node.js secara deterministik menggunakan `npm ci`.
 4. **Lint**: Memeriksa kualitas dan kepatuhan standar kode TypeScript/JavaScript (`npm run lint --if-present`).
 5. **Test**: Menjalankan pengujian otomatis yang terdiri dari unit test (`npm run test:unit --if-present`) dan feature test (`npm run test:feature --if-present`).
 6. **Build**: Melakukan kompilasi kode sumber TypeScript ke JavaScript murni menggunakan `npm run build` (`tsc && tsc-alias`).
-7. **Docker Build & Push**: Melakukan login ke Docker Registry, mem-build Docker image dengan tag nomor build (`${BUILD_NUMBER}`) dan `latest`, lalu melakukan _push_ image ke Docker Registry.
-8. **Deploy (Dinamis sesuai `DEPLOY_MODE`)**:
-   - **Docker Standalone**: Melakukan _pull_ image terbaru di VM dari registry, menyalin file `docker-compose.yml`, direktori `infra/`, dan file `.env`, menjalankan migrasi DB (`npm run db:migrate:prod`), lalu menyalakan stack container aplikasi tunggal.
-   - **Docker Multi-Replica**: Melakukan _pull_ image terbaru di VM dari registry, menyalin `docker-compose.multi-replica.yml`, direktori `infra/`, dan file `.env`, menjalankan migrasi DB, lalu melakukan _scaling_ replika container `app` sesuai `REPLICA_COUNT` dengan Nginx Load Balancer.
-   - **Minikube**: Melakukan _pull_ image terbaru di VM dari registry, me-load image ke Minikube (`minikube image load`), menerapkan seluruh manifest Kubernetes (`k8s/`), membuat/memperbarui Kubernetes Secret dari file `.env`, memicu _rollout restart_ deployment `sitako-app`, dan menjalankan migrasi DB di dalam Pod.
-9. **Health Check**: Menguji endpoint aplikasi di VM secara dinamis via `curl` dengan mekanisme pengulangan otomatis (hingga 10 kali percobaan):
-   - Mode `docker-standalone`: Port `8080`, path `/`
-   - Mode `docker-multi-replica`: Port `80` (Nginx), path `/`
-   - Mode `minikube`: Port `80` (Ingress Nginx), path `/api/health` (atau `/`)
-10. **Post Actions (Cleanup & Notification)**: Selalu membersihkan workspace di agent Jenkins (`deleteDir()`) serta mencatat notifikasi status eksekusi pipeline (berhasil / gagal).
+7. **Docker Build & Push**: Mem-build Docker image dengan tag `${BUILD_NUMBER}` dan `latest`; jika `DEPLOY_TARGET=linux-server`, image juga di-push ke Docker Registry.
+8. **Deploy (Dinamis sesuai `DEPLOY_TARGET` & `DEPLOY_MODE`)**:
+   - **Docker Standalone**: Menyalakan stack `docker-compose.yml` (pull image dari registry jika `linux-server`), menjalankan migrasi DB via service `migrate`, dan menjalankan container aplikasi tunggal.
+   - **Docker Multi-Replica**: Menyalakan stack `docker-compose.multi-replica.yml`, menjalankan migrasi DB, melakukan _scaling_ replika container `app` sesuai `REPLICA_COUNT`, serta menyalakan Nginx Load Balancer & Prometheus.
+   - **Minikube**: Me-load image ke Minikube (`minikube image load`), menerapkan manifest `k8s/`, membuat/memperbarui Secret dari `.env`, melakukan _rollout restart_ `sitako-app`, dan menjalankan migrasi DB di dalam Pod.
+9. **Health Check**: Menguji endpoint `/api/health` secara dinamis via `curl` dengan mekanisme retry otomatis:
+   - Mode `docker-standalone`: Port `8080`, path `/api/health`
+   - Mode `docker-multi-replica`: Port `80` (Nginx), path `/api/health`
+   - Mode `minikube`: Port `80` (Ingress Nginx), path `/api/health`
+10. **Post Actions (Cleanup & Notification)**: Selalu membersihkan workspace di agent Jenkins (`deleteDir()`) serta mencatat status eksekusi pipeline.

@@ -3,6 +3,12 @@ pipeline {
 
     parameters {
         choice(
+            name: 'DEPLOY_TARGET',
+            choices: ['linux-server', 'local'],
+            description: 'Target deployment: Server Linux (SSH) atau Local (Docker/Minikube lokal)'
+        )
+
+        choice(
             name: 'DEPLOY_MODE',
             choices: ['docker-standalone', 'docker-multi-replica', 'minikube'],
             description: 'Pilih mode deployment: Standalone, Multi-Replica, atau Minikube'
@@ -17,7 +23,7 @@ pipeline {
         booleanParam(
             name: 'RUN_MIGRATION',
             defaultValue: true,
-            description: 'Jalankan migrasi database otomatis setelah deploy'
+            description: 'Jalankan migrasi database otomatis saat deploy'
         )
     }
 
@@ -27,11 +33,11 @@ pipeline {
         IMAGE_TAG = "${REGISTRY_IMAGE}:${BUILD_NUMBER}"
         IMAGE_LATEST = "${REGISTRY_IMAGE}:latest"
 
-        // Konfigurasi Port Forwarding VirtualBox
-        VM_USER = 'admin-sitako'
-        VM_IP = '127.0.0.1'
-        VM_PORT = '2222'
-        VM_APP_DIR = '/home/admin-sitako/sitako'
+        // Konfigurasi SSH Server Linux (sesuaikan dengan server target atau override di Jenkins)
+        SERVER_USER = 'ubuntu'
+        SERVER_HOST = 'your-linux-server-ip'
+        SERVER_PORT = '22'
+        SERVER_APP_DIR = '/opt/sitako-server'
     }
 
     options {
@@ -43,12 +49,30 @@ pipeline {
     }
 
     stages {
-        stage('Verify VM Connection') {
+        stage('Verify Server Connection') {
+            when {
+                expression { params.DEPLOY_TARGET == 'linux-server' }
+            }
             steps {
                 script {
-                    onVm('''
-                        runSsh "echo 'Koneksi SSH ke VirtualBox berhasil.'"
-                    ''')
+                    withCredentials([sshUserPrivateKey(credentialsId: 'linux-server-ssh-key', keyFileVariable: 'SSH_KEY')]) {
+                        if (isUnix()) {
+                            sh '''
+                                set -e
+                                chmod 600 "$SSH_KEY"
+                                ssh -i "$SSH_KEY" -p "$SERVER_PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "${SERVER_USER}@${SERVER_HOST}" "echo 'Koneksi SSH ke server Linux berhasil.'"
+                            '''
+                        } else {
+                            powershell '''
+                                $ErrorActionPreference = 'Stop'
+                                $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+                                icacls "$env:SSH_KEY" /inheritance:r | Out-Null
+                                icacls "$env:SSH_KEY" /grant:r "${currentUser}:F" | Out-Null
+                                & ssh -p $env:SERVER_PORT -i $env:SSH_KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR "$($env:SERVER_USER)@$($env:SERVER_HOST)" "echo 'Koneksi SSH ke server Linux berhasil.'"
+                                if ($LASTEXITCODE -ne 0) { throw "Koneksi SSH ke server Linux gagal." }
+                            '''
+                        }
+                    }
                 }
             }
         }
@@ -61,83 +85,81 @@ pipeline {
 
         stage('Install Dependencies') {
             steps {
-                powershell '''
-                    $ErrorActionPreference = 'Stop'
-                    npm ci
-                    if ($LASTEXITCODE -ne 0) { throw "npm ci gagal." }
-                '''
+                script {
+                    runLocal('npm ci')
+                }
             }
         }
 
         stage('Lint') {
             steps {
-                powershell '''
-                    $ErrorActionPreference = 'Stop'
-                    npm run lint --if-present
-                    if ($LASTEXITCODE -ne 0) { throw "Lint gagal." }
-                '''
+                script {
+                    runLocal('npm run lint --if-present')
+                }
             }
         }
 
         stage('Test') {
             steps {
-                powershell '''
-                    $ErrorActionPreference = 'Stop'
-                    npm run test:unit --if-present
-                    if ($LASTEXITCODE -ne 0) { throw "Unit test gagal." }
-
-                    npm run test:feature --if-present
-                    if ($LASTEXITCODE -ne 0) { throw "Feature test gagal." }
-                '''
+                script {
+                    runLocal('''
+                        npm run test:unit --if-present
+                        npm run test:feature --if-present
+                    ''')
+                }
             }
         }
 
         stage('Build') {
             steps {
-                powershell '''
-                    $ErrorActionPreference = 'Stop'
-                    npm run build
-                    if ($LASTEXITCODE -ne 0) { throw "Build aplikasi gagal." }
-                '''
+                script {
+                    runLocal('npm run build')
+                }
             }
         }
 
-        // stage('Debug Docker') {
-        //     steps {
-        //         bat '''
-        //             whoami
-        //             echo DOCKER_CONFIG=%DOCKER_CONFIG%
-        //             echo USERPROFILE=%USERPROFILE%
-        //             docker context ls
-        //             type "%USERPROFILE%\\.docker\\config.json"
-        //             docker logout
-        //             docker pull node:22-bookworm-slim
-        //         '''
-        //     }
-        // }
-
         stage('Docker Build & Push') {
             steps {
-                withCredentials([dockerCredentials()]) {
-                    bat '''
-                        echo 1. Login ke Docker Registry...
-                        echo %DOCKER_PASS%| docker login -u %DOCKER_USER% --password-stdin
-                        if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
+                script {
+                    if (params.DEPLOY_TARGET == 'linux-server') {
+                        withCredentials([dockerCredentials()]) {
+                            if (isUnix()) {
+                                sh '''
+                                    set -e
+                                    echo "1. Login ke Docker Registry..."
+                                    echo "$DOCKER_PASS" | docker login -u "$DOCKER_USER" --password-stdin
+                                    echo "2. Memulai proses Docker Build..."
+                                    docker build -t "$IMAGE_TAG" -t "$IMAGE_LATEST" -t "${APP_NAME}:latest" .
+                                    echo "3. Push image versi spesifik & latest..."
+                                    docker push "$IMAGE_TAG"
+                                    docker push "$IMAGE_LATEST"
+                                    docker logout
+                                '''
+                            } else {
+                                bat '''
+                                    echo 1. Login ke Docker Registry...
+                                    echo %DOCKER_PASS%| docker login -u %DOCKER_USER% --password-stdin
+                                    if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
 
-                        echo 2. Memulai proses Docker Build...
-                        docker build -t %IMAGE_TAG% -t %IMAGE_LATEST% .
-                        if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
+                                    echo 2. Memulai proses Docker Build...
+                                    docker build -t %IMAGE_TAG% -t %IMAGE_LATEST% -t %APP_NAME%:latest .
+                                    if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
 
-                        echo 3. Push image versi spesifik...
-                        docker push %IMAGE_TAG%
-                        if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
+                                    echo 3. Push image versi spesifik...
+                                    docker push %IMAGE_TAG%
+                                    if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
 
-                        echo 4. Push image versi latest...
-                        docker push %IMAGE_LATEST%
-                        if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
+                                    echo 4. Push image versi latest...
+                                    docker push %IMAGE_LATEST%
+                                    if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
 
-                        echo Proses Build dan Push Docker Berhasil!
-                    '''
+                                    docker logout
+                                '''
+                            }
+                        }
+                    } else {
+                        runLocal("docker build -t ${env.IMAGE_TAG} -t ${env.IMAGE_LATEST} -t ${env.APP_NAME}:latest .")
+                    }
                 }
             }
         }
@@ -173,34 +195,85 @@ pipeline {
             }
             steps {
                 script {
-                    onVm('''
-                        pullImageOnVm
+                    if (params.DEPLOY_TARGET == 'linux-server') {
+                        withCredentials([
+                            sshUserPrivateKey(credentialsId: 'linux-server-ssh-key', keyFileVariable: 'SSH_KEY'),
+                            file(credentialsId: 'sitako-env', variable: 'DOTENV_FILE'),
+                            dockerCredentials()
+                        ]) {
+                            if (isUnix()) {
+                                sh '''
+                                    set -e
+                                    chmod 600 "$SSH_KEY"
+                                    REMOTE="${SERVER_USER}@${SERVER_HOST}"
+                                    SSH_OPTS="-i $SSH_KEY -p $SERVER_PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+                                    ssh $SSH_OPTS "$REMOTE" "mkdir -p '${SERVER_APP_DIR}' && echo '${DOCKER_PASS}' | docker login -u '${DOCKER_USER}' --password-stdin && docker pull '${IMAGE_TAG}' && docker tag '${IMAGE_TAG}' '${IMAGE_LATEST}' && docker tag '${IMAGE_TAG}' '${APP_NAME}:latest' && docker logout"
+                                    ssh $SSH_OPTS "$REMOTE" "minikube image load '${APP_NAME}:latest' && docker image prune -f"
+                                    scp -r -P "$SERVER_PORT" -i "$SSH_KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR k8s "${REMOTE}:${SERVER_APP_DIR}/"
+                                    ssh $SSH_OPTS "$REMOTE" "kubectl apply -f '${SERVER_APP_DIR}/k8s/00-namespace-and-config.yaml'"
+                                    scp -P "$SERVER_PORT" -i "$SSH_KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$DOTENV_FILE" "${REMOTE}:${SERVER_APP_DIR}/.env.k8s"
+                                    ssh $SSH_OPTS "$REMOTE" "chmod 600 '${SERVER_APP_DIR}/.env.k8s' && kubectl create secret generic sitako-secret --from-env-file='${SERVER_APP_DIR}/.env.k8s' -n sitako --dry-run=client -o yaml | kubectl apply -f -"
+                                    ssh $SSH_OPTS "$REMOTE" "kubectl apply -f '${SERVER_APP_DIR}/k8s/' && kubectl rollout restart deployment/sitako-app -n sitako && kubectl rollout status deployment/sitako-app -n sitako --timeout=300s && kubectl rollout status statefulset/database -n sitako --timeout=300s"
+                                    if [ "${RUN_MIGRATION}" = "true" ]; then
+                                        ssh $SSH_OPTS "$REMOTE" "kubectl exec -n sitako deploy/sitako-app -c backend -- npm run db:migrate:prod"
+                                    fi
+                                '''
+                            } else {
+                                powershell '''
+                                    $ErrorActionPreference = 'Stop'
+                                    $remote = "$($env:SERVER_USER)@$($env:SERVER_HOST)"
+                                    $sshOptions = @('-i', $env:SSH_KEY, '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=NUL', '-o', 'LogLevel=ERROR')
+                                    $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+                                    icacls "$env:SSH_KEY" /inheritance:r | Out-Null
+                                    icacls "$env:SSH_KEY" /grant:r "${currentUser}:F" | Out-Null
 
-                        # 1. Load image lokal ke Minikube
-                        runSsh "minikube image load '${env:APP_NAME}:latest' && docker image prune -f"
-
-                        # 2. Copy manifest, lalu buat namespace dulu
-                        copyToVm k8s "$env:VM_APP_DIR/"
-                        runSsh "kubectl apply -f '$env:VM_APP_DIR/k8s/00-namespace-and-config.yaml'"
-
-                        # 3. Buat/Update Secret dari .env
-                        copyToVm $env:DOTENV_FILE "$env:VM_APP_DIR/.env.k8s"
-                        runSsh "chmod 600 '$env:VM_APP_DIR/.env.k8s'"
-                        runSsh "kubectl create secret generic sitako-secret --from-env-file='$env:VM_APP_DIR/.env.k8s' -n sitako --dry-run=client -o yaml | kubectl apply -f -"
-
-                        # 4. Apply semua manifest, restart, tunggu app dan database siap
-                        runSsh "kubectl apply -f '$env:VM_APP_DIR/k8s/' && kubectl rollout restart deployment/sitako-app -n sitako"
-                        runSsh "kubectl rollout status deployment/sitako-app -n sitako --timeout=300s"
-                        runSsh "kubectl rollout status statefulset/database -n sitako --timeout=300s"
-
-                        # 5. Migrasi database
-                        if ($env:RUN_MIGRATION -eq 'true') {
-                            runSsh "kubectl exec -n sitako deploy/sitako-app -c backend -- npm run db:migrate:prod"
+                                    & ssh -p $env:SERVER_PORT @sshOptions $remote "mkdir -p '$env:SERVER_APP_DIR' && echo '$env:DOCKER_PASS' | docker login -u '$env:DOCKER_USER' --password-stdin && docker pull '$env:IMAGE_TAG' && docker tag '$env:IMAGE_TAG' '$env:IMAGE_LATEST' && docker tag '$env:IMAGE_TAG' '${env:APP_NAME}:latest' && docker logout"
+                                    if ($LASTEXITCODE -ne 0) { throw "Gagal pull image di server Linux." }
+                                    & ssh -p $env:SERVER_PORT @sshOptions $remote "minikube image load '${env:APP_NAME}:latest' && docker image prune -f"
+                                    & scp -r -P $env:SERVER_PORT @sshOptions k8s "${remote}:$env:SERVER_APP_DIR/"
+                                    & ssh -p $env:SERVER_PORT @sshOptions $remote "kubectl apply -f '$env:SERVER_APP_DIR/k8s/00-namespace-and-config.yaml'"
+                                    & scp -P $env:SERVER_PORT @sshOptions $env:DOTENV_FILE "${remote}:$env:SERVER_APP_DIR/.env.k8s"
+                                    & ssh -p $env:SERVER_PORT @sshOptions $remote "chmod 600 '$env:SERVER_APP_DIR/.env.k8s' && kubectl create secret generic sitako-secret --from-env-file='$env:SERVER_APP_DIR/.env.k8s' -n sitako --dry-run=client -o yaml | kubectl apply -f -"
+                                    & ssh -p $env:SERVER_PORT @sshOptions $remote "kubectl apply -f '$env:SERVER_APP_DIR/k8s/' && kubectl rollout restart deployment/sitako-app -n sitako && kubectl rollout status deployment/sitako-app -n sitako --timeout=300s && kubectl rollout status statefulset/database -n sitako --timeout=300s"
+                                    if ($env:RUN_MIGRATION -eq 'true') {
+                                        & ssh -p $env:SERVER_PORT @sshOptions $remote "kubectl exec -n sitako deploy/sitako-app -c backend -- npm run db:migrate:prod"
+                                    }
+                                '''
+                            }
                         }
-                    ''', [
-                        file(credentialsId: 'sitako-env', variable: 'DOTENV_FILE'),
-                        dockerCredentials()
-                    ])
+                    } else {
+                        withCredentials([file(credentialsId: 'sitako-env', variable: 'DOTENV_FILE')]) {
+                            if (isUnix()) {
+                                sh '''
+                                    set -e
+                                    minikube image load sitako-server:latest
+                                    kubectl apply -f k8s/00-namespace-and-config.yaml
+                                    kubectl create secret generic sitako-secret --from-env-file="$DOTENV_FILE" -n sitako --dry-run=client -o yaml | kubectl apply -f -
+                                    kubectl apply -f k8s/
+                                    kubectl rollout restart deployment/sitako-app -n sitako
+                                    kubectl rollout status deployment/sitako-app -n sitako --timeout=300s
+                                    kubectl rollout status statefulset/database -n sitako --timeout=300s
+                                '''
+                                if (params.RUN_MIGRATION) {
+                                    sh 'kubectl exec -n sitako deploy/sitako-app -c backend -- npm run db:migrate:prod'
+                                }
+                            } else {
+                                powershell '''
+                                    $ErrorActionPreference = 'Stop'
+                                    minikube image load sitako-server:latest
+                                    kubectl apply -f k8s/00-namespace-and-config.yaml
+                                    kubectl create secret generic sitako-secret --from-env-file="$env:DOTENV_FILE" -n sitako --dry-run=client -o yaml | kubectl apply -f -
+                                    kubectl apply -f k8s/
+                                    kubectl rollout restart deployment/sitako-app -n sitako
+                                    kubectl rollout status deployment/sitako-app -n sitako --timeout=300s
+                                    kubectl rollout status statefulset/database -n sitako --timeout=300s
+                                '''
+                                if (params.RUN_MIGRATION) {
+                                    powershell 'kubectl exec -n sitako deploy/sitako-app -c backend -- npm run db:migrate:prod'
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -209,22 +282,86 @@ pipeline {
             steps {
                 script {
                     def healthPort = (params.DEPLOY_MODE == 'docker-multi-replica' || params.DEPLOY_MODE == 'minikube') ? '80' : '8080'
-                    def healthPath = params.DEPLOY_MODE == 'minikube' ? '/api/health' : '/'
+                    def healthPath = '/api/health'
                     withEnv(["HEALTH_PORT=${healthPort}", "HEALTH_PATH=${healthPath}"]) {
-                        onVm('''
-                            Start-Sleep -Seconds 20
+                        if (params.DEPLOY_TARGET == 'linux-server') {
+                            withCredentials([sshUserPrivateKey(credentialsId: 'linux-server-ssh-key', keyFileVariable: 'SSH_KEY')]) {
+                                if (isUnix()) {
+                                    sh '''
+                                        set -e
+                                        chmod 600 "$SSH_KEY"
+                                        REMOTE="${SERVER_USER}@${SERVER_HOST}"
+                                        SSH_OPTS="-i $SSH_KEY -p $SERVER_PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+                                        sleep 15
+                                        healthy=0
+                                        for attempt in $(seq 1 10); do
+                                            echo "Mengecek status aplikasi di server Linux... (Percobaan $attempt dari 10)"
+                                            if ssh $SSH_OPTS "$REMOTE" "TARGET=\\$(minikube ip 2>/dev/null || echo localhost); curl -sf --max-time 5 -o /dev/null http://\\$TARGET:${HEALTH_PORT}${HEALTH_PATH} || curl -sf --max-time 5 -o /dev/null http://localhost:${HEALTH_PORT}${HEALTH_PATH}"; then
+                                                healthy=1
+                                                break
+                                            fi
+                                            sleep 10
+                                        done
+                                        if [ "$healthy" -ne 1 ]; then
+                                            echo "Aplikasi gagal berjalan atau tidak merespons setelah 10 percobaan." >&2
+                                            exit 1
+                                        fi
+                                        echo "Health check berhasil!"
+                                    '''
+                                } else {
+                                    powershell '''
+                                        $ErrorActionPreference = 'Stop'
+                                        $remote = "$($env:SERVER_USER)@$($env:SERVER_HOST)"
+                                        $sshOptions = @('-i', $env:SSH_KEY, '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=NUL', '-o', 'LogLevel=ERROR')
+                                        $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+                                        icacls "$env:SSH_KEY" /inheritance:r | Out-Null
+                                        icacls "$env:SSH_KEY" /grant:r "${currentUser}:F" | Out-Null
 
-                            $healthy = $false
-                            for ($attempt = 1; $attempt -le 10 -and -not $healthy; $attempt++) {
-                                Write-Host "Mengecek status aplikasi... (Percobaan $attempt dari 10)"
-                                & ssh -p $env:VM_PORT @sshOptions $remote "TARGET=\$(minikube ip 2>/dev/null || echo localhost); curl -sf --max-time 5 -o /dev/null http://\$TARGET:$env:HEALTH_PORT$env:HEALTH_PATH || curl -sf --max-time 5 -o /dev/null http://localhost:$env:HEALTH_PORT$env:HEALTH_PATH"
-                                $healthy = $LASTEXITCODE -eq 0
-                                if (-not $healthy) { Start-Sleep -Seconds 10 }
+                                        Start-Sleep -Seconds 15
+                                        $healthy = $false
+                                        for ($attempt = 1; $attempt -le 10 -and -not $healthy; $attempt++) {
+                                            Write-Host "Mengecek status aplikasi di server Linux... (Percobaan $attempt dari 10)"
+                                            & ssh -p $env:SERVER_PORT @sshOptions $remote "TARGET=\$(minikube ip 2>/dev/null || echo localhost); curl -sf --max-time 5 -o /dev/null http://\$TARGET:$env:HEALTH_PORT$env:HEALTH_PATH || curl -sf --max-time 5 -o /dev/null http://localhost:$env:HEALTH_PORT$env:HEALTH_PATH"
+                                            $healthy = $LASTEXITCODE -eq 0
+                                            if (-not $healthy) { Start-Sleep -Seconds 10 }
+                                        }
+                                        if (-not $healthy) { throw "Aplikasi gagal berjalan atau tidak merespons setelah 10 percobaan." }
+                                        Write-Host "Health check berhasil!"
+                                    '''
+                                }
                             }
-
-                            if (-not $healthy) { throw "Aplikasi gagal berjalan atau tidak merespons setelah 10 percobaan." }
-                            Write-Host "Health check berhasil!"
-                        ''')
+                        } else {
+                            if (isUnix()) {
+                                sh '''
+                                    set -e
+                                    sleep 10
+                                    for attempt in $(seq 1 10); do
+                                        echo "Mengecek status aplikasi lokal... (Percobaan $attempt dari 10)"
+                                        if curl -sf --max-time 5 -o /dev/null "http://localhost:${HEALTH_PORT}${HEALTH_PATH}"; then
+                                            echo "Health check berhasil!"
+                                            exit 0
+                                        fi
+                                        sleep 5
+                                    done
+                                    echo "Aplikasi gagal merespons setelah 10 percobaan." >&2
+                                    exit 1
+                                '''
+                            } else {
+                                powershell '''
+                                    $ErrorActionPreference = 'Stop'
+                                    Start-Sleep -Seconds 10
+                                    $healthy = $false
+                                    for ($attempt = 1; $attempt -le 10 -and -not $healthy; $attempt++) {
+                                        Write-Host "Mengecek status aplikasi lokal... (Percobaan $attempt dari 10)"
+                                        & curl.exe -sf --max-time 5 -o NUL "http://localhost:$($env:HEALTH_PORT)$($env:HEALTH_PATH)"
+                                        $healthy = $LASTEXITCODE -eq 0
+                                        if (-not $healthy) { Start-Sleep -Seconds 5 }
+                                    }
+                                    if (-not $healthy) { throw "Aplikasi gagal merespons setelah 10 percobaan." }
+                                    Write-Host "Health check berhasil!"
+                                '''
+                            }
+                        }
                     }
                 }
             }
@@ -236,10 +373,10 @@ pipeline {
             deleteDir()
         }
         success {
-            echo "Pipeline SITAKO ($DEPLOY_MODE) selesai dengan sukses."
+            echo "Pipeline SITAKO (${params.DEPLOY_TARGET} / ${params.DEPLOY_MODE}) selesai dengan sukses."
         }
         failure {
-            echo "Pipeline SITAKO ($DEPLOY_MODE) gagal."
+            echo "Pipeline SITAKO (${params.DEPLOY_TARGET} / ${params.DEPLOY_MODE}) gagal."
         }
     }
 }
@@ -252,88 +389,181 @@ def dockerCredentials() {
     )
 }
 
-// Helper PowerShell yang dipakai semua stage yang berbicara dengan VM.
-String vmPrelude() {
-    return '''
-        $ErrorActionPreference = 'Stop'
-
-        $remote = "$($env:VM_USER)@$($env:VM_IP)"
-        $sshOptions = @('-i', $env:SSH_KEY, '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=NUL', '-o', 'LogLevel=ERROR')
-
-        $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-        icacls "$env:SSH_KEY" /inheritance:r | Out-Null
-        icacls "$env:SSH_KEY" /grant:r "${currentUser}:F" | Out-Null
-
-        Write-Host "scp yang dipakai: $((Get-Command scp).Source)"
-
-        function runSsh([string]$command) {
-            & ssh -p $env:VM_PORT @sshOptions $remote $command
-            if ($LASTEXITCODE -ne 0) { throw "Perintah SSH gagal: $command" }
-        }
-
-        function copyToVm([string]$source, [string]$target) {
-            if (-not (Test-Path -LiteralPath $source)) {
-                throw "'$source' tidak ditemukan di workspace ($(Get-Location))."
-            }
-            & scp -r -P $env:VM_PORT @sshOptions $source "${remote}:$target"
-            if ($LASTEXITCODE -ne 0) { throw "Transfer '$source' gagal." }
-        }
-
-        function pullImageOnVm {
-            & ssh -p $env:VM_PORT @sshOptions $remote "mkdir -p '$env:VM_APP_DIR' && echo '$env:DOCKER_PASS' | docker login -u '$env:DOCKER_USER' --password-stdin && docker pull '$env:IMAGE_TAG' && docker tag '$env:IMAGE_TAG' '$env:IMAGE_LATEST' && docker tag '$env:IMAGE_TAG' '${env:APP_NAME}:latest' && docker logout"
-            if ($LASTEXITCODE -ne 0) { throw "Gagal pull image di VM." }
-        }
-    '''
-}
-
-// Menjalankan script PowerShell dengan SSH key (dan credential tambahan bila ada).
-def onVm(String script, List extraCredentials = []) {
-    withCredentials([sshUserPrivateKey(credentialsId: 'vbox-ssh-key', keyFileVariable: 'SSH_KEY')] + extraCredentials) {
-        powershell(vmPrelude() + script)
+def runLocal(String command) {
+    if (isUnix()) {
+        sh """
+            set -e
+            ${command}
+        """
+    } else {
+        powershell """
+            \$ErrorActionPreference = 'Stop'
+            ${command}
+            if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+        """
     }
 }
 
-// Deploy standalone dan multi-replica sama, hanya beda compose file, jumlah replika, dan service tambahan.
+// Menjalankan script ke server Linux via SSH (mendukung agent Jenkins Linux maupun Windows).
+def onLinuxServer(String bashScript, List extraCredentials = []) {
+    withCredentials([sshUserPrivateKey(credentialsId: 'linux-server-ssh-key', keyFileVariable: 'SSH_KEY')] + extraCredentials) {
+        if (isUnix()) {
+            sh """
+                set -e
+                chmod 600 "\$SSH_KEY"
+                REMOTE="\${SERVER_USER}@\${SERVER_HOST}"
+                SSH_OPTS="-i \$SSH_KEY -p \$SERVER_PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+
+                runSsh() {
+                    ssh \$SSH_OPTS "\$REMOTE" "\$1"
+                }
+
+                copyToServer() {
+                    scp -r -P "\$SERVER_PORT" -i "\$SSH_KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "\$1" "\${REMOTE}:\$2"
+                }
+
+                pullImageOnServer() {
+                    runSsh "mkdir -p '\${SERVER_APP_DIR}' && echo '\${DOCKER_PASS}' | docker login -u '\${DOCKER_USER}' --password-stdin && docker pull '\${IMAGE_TAG}' && docker tag '\${IMAGE_TAG}' '\${IMAGE_LATEST}' && docker tag '\${IMAGE_TAG}' '\${APP_NAME}:latest' && docker logout"
+                }
+
+                ${bashScript}
+            """
+        } else {
+            powershell """
+                \$ErrorActionPreference = 'Stop'
+                \$remote = "\$(\$env:SERVER_USER)@\$(\$env:SERVER_HOST)"
+                \$sshOptions = @('-i', \$env:SSH_KEY, '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=NUL', '-o', 'LogLevel=ERROR')
+                \$currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+                icacls "\$env:SSH_KEY" /inheritance:r | Out-Null
+                icacls "\$env:SSH_KEY" /grant:r "\${currentUser}:F" | Out-Null
+
+                function runSsh([string]\$command) {
+                    & ssh -p \$env:SERVER_PORT @sshOptions \$remote \$command
+                    if (\$LASTEXITCODE -ne 0) { throw "Perintah SSH gagal: \$command" }
+                }
+
+                function copyToServer([string]\$source, [string]\$target) {
+                    if (-not (Test-Path -LiteralPath \$source)) {
+                        throw "'\$source' tidak ditemukan di workspace (\$(Get-Location))."
+                    }
+                    & scp -r -P \$env:SERVER_PORT @sshOptions \$source "\${remote}:\$target"
+                    if (\$LASTEXITCODE -ne 0) { throw "Transfer '\$source' gagal." }
+                }
+
+                function pullImageOnServer {
+                    & ssh -p \$env:SERVER_PORT @sshOptions \$remote "mkdir -p '\$env:SERVER_APP_DIR' && echo '\$env:DOCKER_PASS' | docker login -u '\$env:DOCKER_USER' --password-stdin && docker pull '\$env:IMAGE_TAG' && docker tag '\$env:IMAGE_TAG' '\$env:IMAGE_LATEST' && docker tag '\$env:IMAGE_TAG' '\${env:APP_NAME}:latest' && docker logout"
+                    if (\$LASTEXITCODE -ne 0) { throw "Gagal pull image di server Linux." }
+                }
+            """ + convertBashScriptForPs(bashScript)
+        }
+    }
+}
+
+def convertBashScriptForPs(String script) {
+    // Gunakan blok PowerShell native hanya jika agent Jenkins Windows;
+    // untuk kesederhanaan, deployCompose memanggil branch terpisah sesuai isUnix().
+    return script
+}
+
 def deployCompose(String composeFile, String appScale, String edgeServices) {
     def isStandalone = composeFile == 'docker-compose.yml'
+    def otherComposeFile = isStandalone ? 'docker-compose.multi-replica.yml' : 'docker-compose.yml'
+    def otherNetwork = isStandalone ? 'sitako-network' : 'sitako-server_backend'
+
     withEnv([
         "COMPOSE_FILE=${composeFile}",
         "APP_SCALE=${appScale}",
         "EDGE_SERVICES=${edgeServices}",
-        "OTHER_COMPOSE_FILE=${isStandalone ? 'docker-compose.multi-replica.yml' : 'docker-compose.yml'}",
-        "OTHER_NETWORK=${isStandalone ? 'sitako-network' : 'sitako-server_backend'}"
+        "OTHER_COMPOSE_FILE=${otherComposeFile}",
+        "OTHER_NETWORK=${otherNetwork}"
     ]) {
-        onVm('''
-            pullImageOnVm
+        if (params.DEPLOY_TARGET == 'linux-server') {
+            withCredentials([
+                sshUserPrivateKey(credentialsId: 'linux-server-ssh-key', keyFileVariable: 'SSH_KEY'),
+                file(credentialsId: 'sitako-env', variable: 'SITAKO_ENV_FILE'),
+                dockerCredentials()
+            ]) {
+                def remoteCommands = """
+                    set -e
+                    cd "\${SERVER_APP_DIR}"
+                    if docker network inspect "\${OTHER_NETWORK}" >/dev/null 2>&1; then
+                        docker compose -f "\${OTHER_COMPOSE_FILE}" down
+                    fi
+                    docker compose -f "\${COMPOSE_FILE}" up -d --remove-orphans database redis postgres_exporter redis_exporter
+                    if [ "\${RUN_MIGRATION}" = "true" ]; then
+                        docker compose -f "\${COMPOSE_FILE}" run --rm -T migrate
+                    fi
+                    docker compose -f "\${COMPOSE_FILE}" up -d --no-deps --scale app=\${APP_SCALE} --remove-orphans app
+                    docker compose -f "\${COMPOSE_FILE}" up -d --no-deps --force-recreate \${EDGE_SERVICES}
+                    docker image prune -f
+                """
+                if (isUnix()) {
+                    sh """
+                        set -e
+                        chmod 600 "\$SSH_KEY"
+                        REMOTE="\${SERVER_USER}@\${SERVER_HOST}"
+                        SSH_OPTS="-i \$SSH_KEY -p \$SERVER_PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+                        ssh \$SSH_OPTS "\$REMOTE" "mkdir -p '\${SERVER_APP_DIR}/infra' && echo '\${DOCKER_PASS}' | docker login -u '\${DOCKER_USER}' --password-stdin && docker pull '\${IMAGE_TAG}' && docker tag '\${IMAGE_TAG}' '\${IMAGE_LATEST}' && docker tag '\${IMAGE_TAG}' '\${APP_NAME}:latest' && docker logout"
+                        scp -P "\$SERVER_PORT" -i "\$SSH_KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "\${COMPOSE_FILE}" "\${OTHER_COMPOSE_FILE}" "\${REMOTE}:\${SERVER_APP_DIR}/"
+                        scp -r -P "\$SERVER_PORT" -i "\$SSH_KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR infra/nginx infra/prometheus.yml "\${REMOTE}:\${SERVER_APP_DIR}/infra/"
+                        scp -P "\$SERVER_PORT" -i "\$SSH_KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "\${SITAKO_ENV_FILE}" "\${REMOTE}:\${SERVER_APP_DIR}/.env"
+                        ssh \$SSH_OPTS "\$REMOTE" "chmod 600 '\${SERVER_APP_DIR}/.env'"
+                        ssh \$SSH_OPTS "\$REMOTE" '${remoteCommands}'
+                    """
+                } else {
+                    powershell '''
+                        $ErrorActionPreference = 'Stop'
+                        $remote = "$($env:SERVER_USER)@$($env:SERVER_HOST)"
+                        $sshOptions = @('-i', $env:SSH_KEY, '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=NUL', '-o', 'LogLevel=ERROR')
+                        $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+                        icacls "$env:SSH_KEY" /inheritance:r | Out-Null
+                        icacls "$env:SSH_KEY" /grant:r "${currentUser}:F" | Out-Null
 
-            copyToVm $env:COMPOSE_FILE "$env:VM_APP_DIR/$env:COMPOSE_FILE"
+                        & ssh -p $env:SERVER_PORT @sshOptions $remote "mkdir -p '$env:SERVER_APP_DIR/infra' && echo '$env:DOCKER_PASS' | docker login -u '$env:DOCKER_USER' --password-stdin && docker pull '$env:IMAGE_TAG' && docker tag '$env:IMAGE_TAG' '$env:IMAGE_LATEST' && docker tag '$env:IMAGE_TAG' '${env:APP_NAME}:latest' && docker logout"
+                        if ($LASTEXITCODE -ne 0) { throw "Gagal pull image di server Linux." }
 
-            $compose = "cd '$env:VM_APP_DIR' && docker compose -f $env:COMPOSE_FILE"
-            runSsh "$compose stop app 2>/dev/null; $compose rm -f app 2>/dev/null; true"
+                        & scp -P $env:SERVER_PORT @sshOptions $env:COMPOSE_FILE $env:OTHER_COMPOSE_FILE "${remote}:$env:SERVER_APP_DIR/"
+                        & scp -r -P $env:SERVER_PORT @sshOptions infra/nginx infra/prometheus.yml "${remote}:$env:SERVER_APP_DIR/infra/"
+                        & scp -P $env:SERVER_PORT @sshOptions $env:SITAKO_ENV_FILE "${remote}:$env:SERVER_APP_DIR/.env"
+                        if ($LASTEXITCODE -ne 0) { throw "Gagal menyalin file konfigurasi ke server Linux." }
 
-            runSsh "mkdir -p '$env:VM_APP_DIR/infra'"
-            copyToVm infra/nginx "$env:VM_APP_DIR/infra/"
-            copyToVm infra/prometheus.yml "$env:VM_APP_DIR/infra/prometheus.yml"
-            copyToVm $env:SITAKO_ENV_FILE "$env:VM_APP_DIR/.env"
-            runSsh "chmod 600 '$env:VM_APP_DIR/.env'"
-
-            # Pindah mode: matikan stack mode lain jika network-nya masih ada (volume tetap aman)
-            copyToVm $env:OTHER_COMPOSE_FILE "$env:VM_APP_DIR/$env:OTHER_COMPOSE_FILE"
-            runSsh "cd '$env:VM_APP_DIR' && if docker network inspect $env:OTHER_NETWORK >/dev/null 2>&1; then docker compose -f $env:OTHER_COMPOSE_FILE down; fi"
-
-            runSsh "$compose up -d --remove-orphans database redis postgres_exporter redis_exporter"
-
-            if ($env:RUN_MIGRATION -eq 'true') {
-                Start-Sleep -Seconds 10
-                runSsh "$compose run --rm -T app npm run db:migrate:prod"
+                        & ssh -p $env:SERVER_PORT @sshOptions $remote "chmod 600 '$env:SERVER_APP_DIR/.env' && cd '$env:SERVER_APP_DIR' && if docker network inspect $env:OTHER_NETWORK >/dev/null 2>&1; then docker compose -f $env:OTHER_COMPOSE_FILE down; fi && docker compose -f $env:COMPOSE_FILE up -d --remove-orphans database redis postgres_exporter redis_exporter && if [ '$env:RUN_MIGRATION' = 'true' ]; then docker compose -f $env:COMPOSE_FILE run --rm -T migrate; fi && docker compose -f $env:COMPOSE_FILE up -d --no-deps --scale app=$env:APP_SCALE --remove-orphans app && docker compose -f $env:COMPOSE_FILE up -d --no-deps --force-recreate $env:EDGE_SERVICES && docker image prune -f"
+                        if ($LASTEXITCODE -ne 0) { throw "Gagal menjalankan Docker Compose di server Linux." }
+                    '''
+                }
             }
-
-            runSsh "$compose up -d --scale app=$env:APP_SCALE --remove-orphans app"
-            # --no-deps: jangan sentuh app (jumlah replika tetap); --force-recreate: nginx resolve ulang IP app yang baru
-            runSsh "$compose up -d --no-deps --force-recreate $env:EDGE_SERVICES && docker image prune -f"
-        ''', [
-            file(credentialsId: 'sitako-env', variable: 'SITAKO_ENV_FILE'),
-            dockerCredentials()
-        ])
+        } else {
+            withCredentials([file(credentialsId: 'sitako-env', variable: 'SITAKO_ENV_FILE')]) {
+                if (isUnix()) {
+                    sh """
+                        set -e
+                        cp "\$SITAKO_ENV_FILE" .env
+                        docker compose -f ${otherComposeFile} down 2>/dev/null || true
+                        docker compose -f ${composeFile} up -d --remove-orphans database redis postgres_exporter redis_exporter
+                        if [ "\${RUN_MIGRATION}" = "true" ]; then
+                            docker compose -f ${composeFile} run --rm -T migrate
+                        fi
+                        docker compose -f ${composeFile} up -d --no-deps --scale app=${appScale} --remove-orphans app
+                        docker compose -f ${composeFile} up -d --no-deps --force-recreate ${edgeServices}
+                    """
+                } else {
+                    powershell """
+                        \$ErrorActionPreference = 'Stop'
+                        Copy-Item -LiteralPath "\$env:SITAKO_ENV_FILE" -Destination ".env" -Force
+                        docker compose -f ${otherComposeFile} down 2>\$null
+                        docker compose -f ${composeFile} up -d --remove-orphans database redis postgres_exporter redis_exporter
+                        if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+                        if (\$env:RUN_MIGRATION -eq 'true') {
+                            docker compose -f ${composeFile} run --rm -T migrate
+                            if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+                        }
+                        docker compose -f ${composeFile} up -d --no-deps --scale app=${appScale} --remove-orphans app
+                        if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+                        docker compose -f ${composeFile} up -d --no-deps --force-recreate ${edgeServices}
+                        if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+                    """
+                }
+            }
+        }
     }
 }

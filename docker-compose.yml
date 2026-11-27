@@ -2,6 +2,9 @@ name: sitako-server
 
 services:
   app:
+    build:
+      context: .
+      dockerfile: Dockerfile
     image: sitako-server:latest
     container_name: sitako-app
     restart: unless-stopped
@@ -20,11 +23,13 @@ services:
       database:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     networks:
       - backend
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:${PORT:-8080}/"]
+      test: ["CMD", "curl", "-f", "http://localhost:${PORT:-8080}/api/health"]
       interval: 30s
       timeout: 10s
       retries: 5
@@ -36,6 +41,26 @@ services:
         max-file: "3"
     extra_hosts:
       - "host.docker.internal:host-gateway"
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: sitako-server:latest
+    container_name: sitako-migrate
+    restart: "no"
+    command: ["npm", "run", "db:migrate:prod"]
+    environment:
+      - NODE_ENV=${NODE_ENV:-production}
+      - POSTGRES_HOST=database
+      - REDIS_HOST=redis
+    env_file:
+      - .env
+    depends_on:
+      database:
+        condition: service_healthy
+    networks:
+      - backend
 
   database:
     image: postgres:18-alpine
@@ -68,6 +93,11 @@ services:
       - redis-data:/data
     networks:
       - backend
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
   # --- Monitoring stack ---
 
