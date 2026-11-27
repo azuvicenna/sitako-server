@@ -34,7 +34,7 @@ export const updateMyProfile = async (req: Request, res: Response) => {
     }
 
     const validatedFile = req.file ? imageFileSchema.parse(req.file) : undefined;
-    const result = await updateProfileService(userId, role, req.body, validatedFile);
+    const result = await updateProfileService(userId, role, req.body ?? {}, validatedFile);
 
     if (!result) {
       return sendFail(res, 404, 'Profil tidak ditemukan');
